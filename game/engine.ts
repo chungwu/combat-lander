@@ -159,11 +159,16 @@ export class BaseLanderEngine {
   }
 
   /**
-   * Removes snapshots or player inputs older than `lookback` steps
+   * Removes snapshots and player inputs from before `oldestKept`. Entries at
+   * exactly `oldestKept` are kept so that we can still rewind to it.
    */
   protected garbageCollect(oldestKept: number) {
     trimByTime(this.snapshots, oldestKept);
     trimByTime(this.playerInputs, oldestKept);
+  }
+
+  protected get oldestSnapshotTime() {
+    return this.snapshots[0]?.time;
   }
 }
 
@@ -175,10 +180,9 @@ export interface GameSnapshot {
 
 
 function trimByTime(timed: {time: number}[], removeOlderThanTime: number) {
-  const index = timed.findIndex(x => x.time > removeOlderThanTime);
-  if (index > 0) {
-    timed.splice(0, index);
-  }
+  const index = timed.findIndex(x => x.time >= removeOlderThanTime);
+  // index === -1 means every entry is older, so all of them go
+  timed.splice(0, index < 0 ? timed.length : index);
 }
 
 const STEP_INTERVAL_MS = 1000 / STEPS_PER_SECOND;

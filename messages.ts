@@ -13,6 +13,14 @@ export type GameInputEvent =
   | { type: "joystick", targetThrottle: number, targetRotation: number | null, rotatingLeft: boolean | null, rotatingRight: boolean | null }
   | { type: "fire-rocket", rocketType: RocketType, id: string }
   | { type: "joined", playerId: string, name: string, color: LanderColor, startX: number, startY: number}
+  | { type: "left", playerId: string }
+  | { type: "player-info", name: string, color: LanderColor }
+
+/**
+ * Events that only the server may create. Clients send the other event types;
+ * the server stamps these itself so they replay correctly after a rewind.
+ */
+export const SERVER_ONLY_INPUT_EVENTS: readonly GameInputEvent["type"][] = ["joined", "left", "player-info"];
 
 export interface JoinMessage extends Message {
   type: "join";

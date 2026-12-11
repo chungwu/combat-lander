@@ -244,6 +244,9 @@ export class CanvasRenderer {
       gfx.destroy();
       this.screenRoot.removeChild(gfx);
     }
+    // Forget destroyed objects, so that an object that comes back with the same
+    // id (e.g. a player who reconnects) gets fresh graphics.
+    this.id2label.delete(id);
 
     const trails = this.id2trails.get(id);
     if (trails) {
@@ -254,6 +257,7 @@ export class CanvasRenderer {
         }
       }
     }
+    this.id2trails.delete(id);
   }
 
   private updateViewport(game: LanderGameState, playerId: string) {
