@@ -25,6 +25,7 @@ existing PartySocket client is retained.
 npm run typecheck
 npm run build:server
 npm run test:multiplayer # Requires the local multiplayer server to be running.
+npm run test:sync # Simulates several players over a laggy network; no server needed.
 npm run build
 ```
 

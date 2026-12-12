@@ -192,6 +192,19 @@ export class LanderGameState {
         });
         this.landers.push(lander);
       }
+    } else if (event.type === "left") {
+      const lander = this.landers.find(l => l.id === event.playerId);
+      if (lander) {
+        pull(this.landers, lander);
+        this.world.removeRigidBody(lander.body);
+      }
+    } else if (event.type === "player-info") {
+      // Applies to dead landers too
+      const lander = this.landers.find(l => l.id === playerId);
+      if (lander) {
+        lander.name = event.name;
+        lander.color = event.color;
+      }
     } else {
       const lander = this.landers.find(l => l.id === playerId);
       if (lander && lander.isAlive()) {

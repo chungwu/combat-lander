@@ -11,7 +11,8 @@
     "build:server": "wrangler deploy --dry-run --outdir /tmp/combat-lander-worker",
     "deploy:server": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test:multiplayer": "node scripts/test-multiplayer.mjs"
+    "test:multiplayer": "node scripts/test-multiplayer.mjs",
+    "test:sync": "node scripts/run-sync-sim.mjs"
   },
   "dependencies": {
     "@dimforge/rapier2d": "^0.12.0",
@@ -45,6 +46,7 @@
     "@types/node": "^20",
     "@types/react": "^18",
     "@types/react-dom": "^18",
+    "esbuild": "0.28.2",
     "typescript": "^5",
     "wrangler": "4.149.0"
   }

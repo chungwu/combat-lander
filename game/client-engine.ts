@@ -1,9 +1,8 @@
-import { ChatMessage, ClientMessage, GameInputEvent, PartialSyncMessage, PlayerInputMessage, ResetOptions, ResetPendingMessage, ServerMessage } from "@/messages";
+import { ChatMessage, ClientMessage, GameInputEvent, PartialSyncMessage, PlayerInputMessage, ResetOptions, ResetPendingMessage, SERVER_ONLY_INPUT_EVENTS, ServerMessage } from "@/messages";
 import PartySocket from "partysocket";
 import { GameOptions, LanderGameState } from "./game-state";
 import { BaseLanderEngine, GameSnapshot } from "./engine";
-import assert from "assert";
-import { CLIENT_SNAPSHOT_FREQ, CLIENT_SNAPSHOT_GC_FREQ, PARTIAL_SYNC_FREQ } from "./constants";
+import { CLIENT_SNAPSHOT_FREQ, CLIENT_SNAPSHOT_GC_FREQ, STEPS_PER_SECOND } from "./constants";
 import { computed, makeObservable, observable, runInAction } from "mobx";
 import { KeyboardController } from "./controls";
 import pull from "lodash/pull";
@@ -28,6 +27,8 @@ export class ClientLanderEngine extends BaseLanderEngine {
     this.lastSyncTimestep = initialTimeStep;
     this.controller = new KeyboardController(this);
     this.resetPending = undefined;
+    // Snapshot the initial state so inputs stamped at this step can be rewound to.
+    this.saveSnapshot();
     makeObservable(this, {
       selfLander: computed,
       timestep: observable,
@@ -57,15 +58,24 @@ export class ClientLanderEngine extends BaseLanderEngine {
   handleMessage(msg: ServerMessage) {
     runInAction(() => {
       if (msg.gameId !== this.game.id && msg.type !== "reset") {
+        if (msg.type === "partial") {
+          msg.payload.world.free();
+        }
         return;
       }
       console.log(`[${this.timestep}] GOT MESSAGE ${msg.type} @ ${msg.time}`, msg);
-      if (msg.type === "partial" && !this.game.wonPlayer) {
-        this.messageQueue.push(msg);
+      if (msg.type === "partial") {
+        if (this.game.wonPlayer) {
+          // The round is over; keep showing how it ended
+          msg.payload.world.free();
+        } else {
+          this.messageQueue.push(msg);
+        }
       } else if (msg.type === "input") {
-        // We can ignore player events from ourselves, as we've already applied
-        // those locally.  
-        if (msg.playerId !== this.playerId) {
+        // We can ignore control events from ourselves, as we've already applied
+        // those locally. Events the server creates about us (like a name
+        // change) still need to be applied.
+        if (msg.playerId !== this.playerId || SERVER_ONLY_INPUT_EVENTS.includes(msg.event.type)) {
           this.messageQueue.push(msg);
         }
       } else if (msg.type === "init") {
@@ -74,6 +84,7 @@ export class ClientLanderEngine extends BaseLanderEngine {
         this.reset();
         this.game.mergeFull(msg.paylod);
         this.initialTimeStep = this.timestep = this.lastSyncTimestep = msg.time;
+        this.saveSnapshot();
       } else if (msg.type === "meta") {
         this.game.mergeMeta(msg.payload);
       } else if (msg.type === "reset-pending") {
@@ -89,8 +100,20 @@ export class ClientLanderEngine extends BaseLanderEngine {
   protected reset() {
     super.reset();
     this.controller.reset();
+    this.freeSyncWorlds(this.messageQueue);
     this.messageQueue.splice(0, this.messageQueue.length);
+    // Inputs made before the reset belong to the previous game
+    this.localInputsQueue.splice(0, this.localInputsQueue.length);
     this.resetPending = undefined;
+  }
+
+  /** Each partial sync message carries a deserialized wasm World that must be freed. */
+  private freeSyncWorlds(messages: (PartialSyncMessage | PlayerInputMessage)[]) {
+    for (const msg of messages) {
+      if (msg.type === "partial") {
+        msg.payload.world.free();
+      }
+    }
   }
 
   timerStep() {
@@ -147,14 +170,32 @@ export class ClientLanderEngine extends BaseLanderEngine {
       // and we ourselves may also still "jump" if we are in contact with other players.
       // But, there's not much we can do there, as we also can't trust that we ourselves
       // have an accurate view of the inputs from other players.
-      const lastServerKnownTimesteps = lastSyncMsg.lastPlayerInputTimesteps[this.playerId] ?? [];
-      const oldestLastServerKnownTimestep = lastServerKnownTimesteps[0] ?? 0;
-      const unseenInputs = this.playerInputs.filter(x => x.playerId === this.playerId && x.time >= oldestLastServerKnownTimestep && x.time <= lastSyncMsg.time && !lastServerKnownTimesteps.includes(x.time));
+      //
+      // A sync at time S is the server's state at the *start* of step S, so our
+      // inputs at S itself are replayed on top of it either way; only inputs
+      // before S matter. Inputs before our last accepted sync were already
+      // checked. And inputs older than MAX_INPUT_DELAY_STEPS before S should
+      // have reached the server long ago; if it still has not seen one, it never
+      // will (or it re-timed it), so waiting longer would only leave us stuck
+      // rejecting every sync.
+      const knownTimes = lastSyncMsg.lastPlayerInputTimesteps[this.playerId] ?? [];
+      const known = new Set(knownTimes);
+      // The server sends at most 100 recent timesteps; we can't judge older ones.
+      const truncatedBefore = knownTimes.length >= 100 ? knownTimes[0] : -Infinity;
+      const checkFrom = Math.max(this.lastSyncTimestep, lastSyncMsg.time - MAX_INPUT_DELAY_STEPS, truncatedBefore);
+      const unseenInputs = this.playerInputs.filter(x =>
+        x.playerId === this.playerId &&
+        !SERVER_ONLY_INPUT_EVENTS.includes(x.event.type) &&
+        x.time >= checkFrom &&
+        x.time < lastSyncMsg.time &&
+        !known.has(x.time)
+      );
       if (unseenInputs.length > 0) {
-        console.log(`[${this.timestep}] STALE partial sync! Server at ${lastSyncMsg.time} only saw [${lastServerKnownTimesteps.join(", ")}] since last sync, but we have [${unseenInputs.map(x => x.time).join(", ")}]`);
+        console.log(`[${this.timestep}] STALE partial sync! Server at ${lastSyncMsg.time} only saw [${knownTimes.join(", ")}] since last sync, but we have [${unseenInputs.map(x => x.time).join(", ")}]`);
+      } else if (lastSyncMsg.time < this.lastSyncTimestep) {
+        console.log(`[${this.timestep}] Ignoring sync from ${lastSyncMsg.time}, older than last sync ${this.lastSyncTimestep}`);
       } else {
         console.log(`[${this.timestep}] Applying sync from ${lastSyncMsg.time}`);
-        assert(lastSyncMsg.time >= this.lastSyncTimestep, `[${this.timestep}] Got sync messages out of order? lastSyncMsg.time=${lastSyncMsg.time} but last sync was ${this.lastSyncTimestep}`);
         // Restore to that snapshot
         const syncSnapshot = {
           time: lastSyncMsg.time,
@@ -168,6 +209,8 @@ export class ClientLanderEngine extends BaseLanderEngine {
         this.lastSyncTimestep = lastSyncMsg.time;
       }
     }
+    // The snapshot above copied what it needed; release the wasm worlds.
+    this.freeSyncWorlds(messages);
 
     const playerInputs = messages.filter((m): m is PlayerInputMessage => m.type === "input");
 
@@ -192,7 +235,7 @@ export class ClientLanderEngine extends BaseLanderEngine {
   }
 
   private processLocalInputsQueue() {
-    let msgs = sortBy(this.localInputsQueue, m => m.time);
+    let msgs = sortBy(this.localInputsQueue, m => m.time).filter(m => m.gameId === this.game.id);
     this.localInputsQueue.splice(0, this.localInputsQueue.length);
 
     // only keep the last joystick event
@@ -287,3 +330,9 @@ export class ClientLanderEngine extends BaseLanderEngine {
     pull(this.chatListeners, listener);
   }
 }
+
+/**
+ * How long, in steps, one of our inputs may take to reach the server before we
+ * stop waiting for a sync that includes it.
+ */
+const MAX_INPUT_DELAY_STEPS = STEPS_PER_SECOND * 2;

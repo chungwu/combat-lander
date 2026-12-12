@@ -1,4 +1,4 @@
-import { ClientMessage, GameInputEvent, PlayerInputMessage, ResetOptions, ResetPendingMessage, ServerMessage } from "@/messages";
+import { ClientMessage, GameInputEvent, PlayerInputMessage, ResetOptions, ResetPendingMessage, SERVER_ONLY_INPUT_EVENTS, ServerMessage } from "@/messages";
 import { Vector2 } from "@dimforge/rapier2d";
 import type { Connection, Server } from "partyserver";
 import { BaseLanderEngine } from "./engine";
@@ -7,7 +7,6 @@ import { Lander } from "./objects/lander";
 import { PACKR } from "./packr";
 import { LANDER_COLORS, LANDING_PAD_STATS, LanderColor, PARTIAL_SYNC_FREQ, RESET_GAME_WAIT, SERVER_SNAPSHOT_FREQ, SERVER_SNAPSHOT_GC_FREQ, WON_GAME_WAIT as END_GAME_WAIT, STEPS_PER_SECOND } from "./constants";
 import random from "lodash/random";
-import pull from "lodash/pull";
 import { sortBy } from "lodash";
 
 export class ServerLanderEngine extends BaseLanderEngine {
@@ -16,6 +15,7 @@ export class ServerLanderEngine extends BaseLanderEngine {
   private intervalId: any | undefined;
   private lastSyncTimestep: number = 0;
   private resetTimestamp: number | undefined = undefined;
+  private resetCause: ResetPendingMessage["cause"] | undefined = undefined;
   private resetTimer: ReturnType<typeof setTimeout> | undefined;
   private inputQueue: PlayerInputMessage[] = [];
 
@@ -27,27 +27,63 @@ export class ServerLanderEngine extends BaseLanderEngine {
       }
     });
     super(game, SERVER_SNAPSHOT_FREQ);
+    this.saveSnapshot();
   }
 
-  private addPlayer(opts: { id: string, name: string, color?: LanderColor }) {
-    const pickColor = () => {
-      const usedColors = this.game.landers.map(s => s.color);
-      let availableColors = LANDER_COLORS.filter(x => !usedColors.includes(x));
-      if (availableColors.length === 0) {
-        availableColors = LANDER_COLORS;
-      }
-      return availableColors[random(0, availableColors.length - 1)];
+  private pickColor() {
+    const usedColors = this.game.landers.map(s => s.color);
+    let availableColors = LANDER_COLORS.filter(x => !usedColors.includes(x));
+    if (availableColors.length === 0) {
+      availableColors = LANDER_COLORS;
     }
-    const lander = Lander.create(this.game, { 
+    return availableColors[random(0, availableColors.length - 1)];
+  }
+
+  private randomStartingLocation() {
+    return new Vector2(
+      Math.random() * this.game.moon.worldWidth,
+      this.game.moon.worldHeight * 0.5
+    );
+  }
+
+  /**
+   * Adds a lander directly to the current state. Only use this while building
+   * a fresh game (no snapshots to rewind to); mid-game joins must go through
+   * `applyServerEvent` so that a rewind replays them.
+   */
+  private addPlayer(opts: { id: string, name: string, color?: LanderColor }) {
+    const existing = this.game.landers.find(l => l.id === opts.id);
+    if (existing) {
+      return existing;
+    }
+    const lander = Lander.create(this.game, {
       ...opts,
-      startingLocation: new Vector2(
-        Math.random() * this.game.moon.worldWidth, 
-        this.game.moon.worldHeight * 0.5
-      ),
-      color: opts.color ?? pickColor()
+      startingLocation: this.randomStartingLocation(),
+      color: opts.color ?? this.pickColor()
     });
     this.game.landers.push(lander);
     return lander;
+  }
+
+  /**
+   * Records a server-originated event (join, leave, player info) at the
+   * current timestep, applies it now, and broadcasts it to every client.
+   * Because it lives in `playerInputs`, rewinding to an earlier snapshot
+   * replays it instead of losing it.
+   */
+  private applyServerEvent(playerId: string, event: GameInputEvent) {
+    const msg: PlayerInputMessage = {
+      type: "input",
+      playerId,
+      gameId: this.game.id,
+      time: this.timestep,
+      event,
+    };
+    this.savePlayerEvent(msg);
+    // Equivalent to applying it at the start of this step; the replay at
+    // this timestep is then a no-op.
+    this.game.applyPlayerInput(playerId, event, this.timestep);
+    this.broadcast(msg);
   }
 
   handleMessage(sender: Connection, msg: ClientMessage) {
@@ -57,33 +93,38 @@ export class ServerLanderEngine extends BaseLanderEngine {
     }
     console.log(`[${this.timestep}] GOT MESSAGE @ ${msg.time} of ${msg.type}`)
     if (msg.type === "join") {
-      const lander = this.addPlayer({
-        id: sender.id,
-        name: msg.name,
-        color: msg.color,
-      });
-      const playerEvent: PlayerInputMessage = {
-        type: "input",
-        playerId: lander.id,
-        gameId: this.game.id,
-        time: msg.time,
-        event: {
+      if (!this.game.landers.some(l => l.id === sender.id)) {
+        const start = this.randomStartingLocation();
+        this.applyServerEvent(sender.id, {
           type: "joined",
-          playerId: lander.id,
-          name: lander.name,
-          color: lander.color,
-          startX: lander.x,
-          startY: lander.y,
-        }
-      };
-      this.savePlayerEvent(playerEvent);
+          playerId: sender.id,
+          name: msg.name,
+          color: msg.color ?? this.pickColor(),
+          startX: start.x,
+          startY: start.y,
+        });
+      }
       this.send(sender, this.makeResetMessage());
-      this.broadcast(playerEvent);
       this.broadcast(this.makePartialMessage());
     } else if (msg.type === "input") {
+      if (!this.acceptInput(sender, msg)) {
+        return;
+      }
       this.inputQueue.push(msg);
       this.broadcast(msg);
     } else if (msg.type === "request-start") {
+      if (this.game.landers.length > 0) {
+        // Someone else already started; treat this as a join instead of
+        // resetting the game out from under them.
+        this.handleMessage(sender, {
+          type: "join",
+          gameId: msg.gameId,
+          time: msg.time,
+          name: msg.playerSettings.name,
+          color: msg.playerSettings.color,
+        });
+        return;
+      }
       this.addPlayer({
         id: sender.id,
         name: msg.playerSettings.name,
@@ -94,6 +135,7 @@ export class ServerLanderEngine extends BaseLanderEngine {
       // Reset in 10 seconds
       const waitTime = 1000 * RESET_GAME_WAIT;
       this.resetTimestamp = new Date().getTime() + waitTime;
+      this.resetCause = "requested";
       this.broadcast(this.makeResetPendingMessage("requested", this.resetTimestamp));
       this.scheduleReset(() => {
         if (this.resetTimestamp != undefined) {
@@ -105,21 +147,53 @@ export class ServerLanderEngine extends BaseLanderEngine {
       clearTimeout(this.resetTimer);
       this.resetTimer = undefined;
       this.resetTimestamp = undefined;
+      this.resetCause = undefined;
       this.broadcast({
         type: "reset-cancelled",
         time: this.timestep,
         gameId: this.game.id,
       });
     } else if (msg.type === "player-info") {
-      const lander = this.game.landers.find(l => l.id === sender.id);
-      if (lander) {
-        lander.name = msg.name;
-        lander.color = msg.color;
+      if (this.game.landers.some(l => l.id === sender.id)) {
+        this.applyServerEvent(sender.id, {
+          type: "player-info",
+          name: msg.name,
+          color: msg.color,
+        });
       }
-      this.broadcast(this.makePartialMessage());
     } else if (msg.type === "chat") {
-      this.broadcast(msg);
+      this.broadcast({ ...msg, playerId: sender.id });
     }
+  }
+
+  /**
+   * Validates a client's input and normalizes it in place. Returns false if
+   * the input should be dropped.
+   */
+  private acceptInput(sender: Connection, msg: PlayerInputMessage) {
+    // Clients may only control their own lander, and only with control events.
+    msg.playerId = sender.id;
+    if (SERVER_ONLY_INPUT_EVENTS.includes(msg.event?.type)) {
+      console.log(`[${this.timestep}] Dropping ${msg.event.type} event sent by client ${sender.id}`);
+      return false;
+    }
+    if (!this.game.landers.some(l => l.id === sender.id)) {
+      return false;
+    }
+    if (this.game.wonPlayer) {
+      // The round is over and the world is frozen; rewinding for late inputs
+      // would only make landers jump.
+      return false;
+    }
+    // We can only apply an input as far back as our oldest snapshot. If the
+    // input is older than that (or implausibly far in the future), apply it
+    // now instead of dropping it, and tell every client the time we used.
+    const oldest = this.oldestSnapshotTime ?? this.timestep;
+    if (!Number.isFinite(msg.time) || msg.time < oldest || msg.time > this.timestep + MAX_INPUT_LEAD_STEPS) {
+      console.log(`[${this.timestep}] Restamping input from ${msg.time} to ${this.timestep}`);
+      msg.time = this.timestep;
+    }
+    return true;
   }
 
   private getLastPlayerInputTimesteps() {
@@ -137,6 +211,7 @@ export class ServerLanderEngine extends BaseLanderEngine {
     clearTimeout(this.resetTimer);
     this.resetTimer = undefined;
     this.resetTimestamp = undefined;
+    this.resetCause = undefined;
     this.inputQueue.splice(0, this.inputQueue.length);
   }
 
@@ -157,7 +232,7 @@ export class ServerLanderEngine extends BaseLanderEngine {
   private resetGame(gameOptions: GameOptions, resetOptions: ResetOptions) {
     const prevGame = this.game;
     const newGame = LanderGameState.createNew({
-      options: gameOptions, 
+      options: gameOptions,
       moon: resetOptions.preserveMap ? prevGame.moon : undefined
     });
     this.game = newGame;
@@ -171,12 +246,16 @@ export class ServerLanderEngine extends BaseLanderEngine {
           name: lander.name,
           color: lander.color
         });
-        if (resetOptions.preserveScores) {
+        if (resetOptions.preserveScores && prevGame.playerWins[lander.id] != null) {
           newGame.playerWins[lander.id] = prevGame.playerWins[lander.id];
         }
       }
     }
+    // The old world lives in wasm memory, which is not garbage collected.
+    prevGame.world.free();
     this.reset();
+    // Snapshot the starting state so inputs stamped at step 0 can be rewound to.
+    this.saveSnapshot();
     this.broadcast(this.makeResetMessage());
   }
 
@@ -187,11 +266,25 @@ export class ServerLanderEngine extends BaseLanderEngine {
       payload: this.game.serializeFull(),
       time: this.timestep
     }));
+    if (this.resetTimestamp != null && this.resetCause) {
+      this.send(conn, this.makeResetPendingMessage(this.resetCause, this.resetTimestamp));
+    }
     this.maybeStart();
   }
 
   onDisconnect(conn: Connection) {
-    pull(this.viewerIds, conn.id);
+    // The same player id can briefly have two connections while reconnecting,
+    // so only remove one entry.
+    const index = this.viewerIds.indexOf(conn.id);
+    if (index >= 0) {
+      this.viewerIds.splice(index, 1);
+    }
+    if (!this.viewerIds.includes(conn.id) && this.game.landers.some(l => l.id === conn.id)) {
+      // Remove the player's lander rather than leave it drifting with its
+      // controls stuck. Their score is kept in case they come back.
+      this.applyServerEvent(conn.id, { type: "left", playerId: conn.id });
+      this.broadcast(this.makePartialMessage());
+    }
     this.maybeStop();
   }
 
@@ -244,8 +337,13 @@ export class ServerLanderEngine extends BaseLanderEngine {
       if (this.game.wonPlayer || allPlayersDead) {
         const waitTime = 1000 * END_GAME_WAIT;
         this.resetTimestamp = new Date().getTime() + waitTime;
+        this.resetCause = this.game.wonPlayer ? "won" : "dead";
+        // Send the final positions before the result, so that clients show
+        // the round ending the way the server decided it (e.g. the winner
+        // actually sitting on the pad).
+        this.broadcast(this.makePartialMessage());
         this.broadcast(this.makeMetaMessage());
-        this.broadcast(this.makeResetPendingMessage(this.game.wonPlayer ? "won" : "dead", this.resetTimestamp));
+        this.broadcast(this.makeResetPendingMessage(this.resetCause, this.resetTimestamp));
         this.scheduleReset(() => {
           if (this.resetTimestamp != undefined) {
             this.resetGame(this.game.options, { preserveMap: false, preserveScores: true});
@@ -292,10 +390,13 @@ export class ServerLanderEngine extends BaseLanderEngine {
       this.savePlayerEvent(msg);
     }
 
-    // Apply the player events we've observed
+    // Rewind to the earliest input in the past and replay; inputs at the
+    // current step or later are applied when we get there.
     const fromTime = msgs[0]?.time;
-    if (fromTime != null) {
-      this.restoreApplyReplay(fromTime, () => 0);
+    if (fromTime != null && fromTime < this.timestep) {
+      if (!this.restoreApplyReplay(fromTime, () => 0)) {
+        console.log(`[${this.timestep}] Could not rewind to ${fromTime}; inputs before ${this.oldestSnapshotTime} are lost`);
+      }
     }
   }
 
@@ -370,3 +471,6 @@ export class ServerLanderEngine extends BaseLanderEngine {
     }
   }
 }
+
+/** How far ahead of the server a client's input timestamp may plausibly be. */
+const MAX_INPUT_LEAD_STEPS = STEPS_PER_SECOND * 2;
