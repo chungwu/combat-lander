@@ -211,6 +211,27 @@ function playRandomly(sim: Sim, peers: SimClient[], seconds: number, seed = 1234
   }
 }
 
+/**
+ * Runs `act` for one player from several random starting spots and reports any
+ * run where the lander's center ends up above the ceiling.
+ */
+function ceilingTrials(act: (sim: Sim, a: SimClient) => void, trials = 8) {
+  const errors: string[] = [];
+  for (let trial = 0; trial < trials; trial++) {
+    const { sim, a } = startTwoPlayers();
+    const h = sim.server.game.moon.worldHeight;
+    act(sim, a);
+    let maxY = -Infinity;
+    for (let i = 0; i < 8 * STEPS_PER_SECOND; i++) {
+      sim.step(1);
+      const lander = sim.server.game.landers.find((l) => l.id === "aaaa");
+      if (lander) maxY = Math.max(maxY, lander.y);
+    }
+    if (maxY > h) errors.push(`trial ${trial}: lander reached y=${maxY.toFixed(1)}, above the ceiling at ${h}`);
+  }
+  return errors;
+}
+
 // ---- Scenarios --------------------------------------------------------------
 
 const settings = (name: string) => ({ name, color: "ruby" as const });
@@ -229,6 +250,71 @@ function startTwoPlayers(latA = 3, latB = 3) {
 }
 
 const scenarios: Record<string, () => string[]> = {
+  "full thrust straight up cannot fly through the ceiling"() {
+    return ceilingTrials((sim, a) => {
+      sim.input(a, { type: "thrust", dir: "up", active: true });
+    });
+  },
+
+  "rocket recoil near the ceiling cannot push a lander through it"() {
+    return ceilingTrials((sim, a) => {
+      sim.input(a, { type: "thrust", dir: "up", active: true });
+      sim.seconds(1.5);
+      // Firing pushes the lander the opposite way to the rocket, i.e. up.
+      sim.input(a, { type: "fire-rocket", rocketType: "big", id: `big-${tick}` });
+      sim.step(4);
+      sim.input(a, { type: "fire-rocket", rocketType: "small", id: `small-${tick}` });
+    });
+  },
+
+  "rockets and landers cannot be driven through the ground"() {
+    const errors: string[] = [];
+    for (let trial = 0; trial < 6; trial++) {
+      const { sim, a } = startTwoPlayers();
+      const lander = sim.server.game.landers.find((l) => l.id === "aaaa")!;
+      // Even trials: upright, firing rockets straight down at the ground.
+      // Odd trials: upside down and falling, so recoil drives the lander down.
+      if (trial % 2 === 1) {
+        for (const c of [sim.server, ...sim.clients.map((c) => c.engine!)]) {
+          const l = c.game.landers.find((l) => l.id === "aaaa")!;
+          l.body.setRotation(Math.PI, true);
+          l.body.setLinvel({ x: 0, y: -250 }, true);
+        }
+      }
+      sim.input(a, { type: "fire-rocket", rocketType: "big", id: `big-${trial}` });
+      sim.step(2);
+      sim.input(a, { type: "fire-rocket", rocketType: "small", id: `small-${trial}` });
+      let minY = Infinity;
+      for (let i = 0; i < 4 * STEPS_PER_SECOND; i++) {
+        sim.step(1);
+        for (const obj of sim.server.game.steppables()) minY = Math.min(minY, obj.y);
+      }
+      if (minY < 0) errors.push(`trial ${trial}: an object reached y=${minY.toFixed(1)}, below the ground`);
+      void lander;
+    }
+    return errors;
+  },
+
+  "crossing the wrap seam fast cannot slip through the ceiling"() {
+    const errors: string[] = [];
+    for (const [x, vx] of [[985, 400], [995, 250], [15, -400], [5, -250], [999, 600], [1, -600]]) {
+      for (const vy of [150, 300, 500]) {
+        const { sim } = startTwoPlayers();
+        const lander = sim.server.game.landers.find((l) => l.id === "aaaa")!;
+        const h = sim.server.game.moon.worldHeight;
+        lander.body.setTranslation({ x, y: h - 40 }, true);
+        lander.body.setLinvel({ x: vx, y: vy }, true);
+        let maxY = -Infinity;
+        for (let i = 0; i < 30; i++) {
+          sim.step(1);
+          maxY = Math.max(maxY, sim.server.game.landers.find((l) => l.id === "aaaa")!.y);
+        }
+        if (maxY > h) errors.push(`start x=${x} v=(${vx},${vy}): reached y=${maxY.toFixed(1)} above the ceiling at ${h}`);
+      }
+    }
+    return errors;
+  },
+
   "joining player is not erased by a late input from another player"() {
     const { sim, a } = startTwoPlayers();
     const c = sim.connect("cccc", 3);
