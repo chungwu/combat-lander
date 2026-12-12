@@ -63,6 +63,10 @@ export class Lander extends GameObject {
     const body = game.world.createRigidBody(
       Rapier.RigidBodyDesc.dynamic()
       .setTranslation(opts.startingLocation.x, opts.startingLocation.y)
+      // The sky and ground are zero-thickness lines; without continuous
+      // collision detection a fast lander (e.g. kicked by rocket recoil) can
+      // cross one within a single step and pass through it.
+      .setCcdEnabled(true)
     );
     const colliderDesc = Rapier.ColliderDesc.ball(LANDER_RADIUS).setRestitution(0.7).setDensity(1).setActiveEvents(ActiveEvents.CONTACT_FORCE_EVENTS | ActiveEvents.COLLISION_EVENTS).setContactForceEventThreshold(0);
     const collider = game.world.createCollider(

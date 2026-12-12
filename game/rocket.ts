@@ -28,7 +28,8 @@ export class Rocket extends GameObject {
     const type = opts.rocketType;
     const rocketSize = ROCKET_STATS[type].radius;
     const body = game.world.createRigidBody(
-      RigidBodyDesc.dynamic()
+      // Rockets are fast enough to tunnel through the sky and ground otherwise
+      RigidBodyDesc.dynamic().setCcdEnabled(true)
     );
     const colliderDesc = ColliderDesc.cuboid(rocketSize, rocketSize).setRestitution(0.9).setDensity(1);
     const collider = game.world.createCollider(colliderDesc, body);
